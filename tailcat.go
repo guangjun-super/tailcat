@@ -389,6 +389,8 @@ type locoBackend struct {
 	allowClient func(key.NodePublic) bool
 
 	mu           sync.Mutex
+	mesh         *meshTable                       // authorized native peers; guarded by mu
+	meshOwners   map[netip.Addr]key.NodePublic    // never reattribute an in-flight decrypted packet
 	clients      map[key.NodePublic]*tailcfg.Node // for the server
 	nextClientID tailcfg.NodeID                   // for the server; never reused after a removal
 	pendingAllow map[key.NodePublic]bool          // client keys with an allowClient call in flight
@@ -442,6 +444,10 @@ func (b *locoBackend) Close() error {
 // Fields documented as needing to be set before Start must likewise
 // be set before the first Listen call.
 type Server struct {
+	// MeshAddress and OnMeshPacket opt into native IPv4 on this server's engine.
+	// Set both before Start. The callback must not retain the borrowed packet.
+	MeshAddress  netip.Addr
+	OnMeshPacket func(key.NodePublic, []byte)
 	// Key is the server's node identity.
 	// If zero, Start generates a new ephemeral key.
 	Key key.NodePrivate
@@ -711,6 +717,12 @@ func (s *Server) startLocked(ctx context.Context) error {
 	sys.Set(store)
 
 	lb.isServer = true
+	if s.MeshAddress.IsValid() || s.OnMeshPacket != nil {
+		if !s.MeshAddress.Is4() || s.OnMeshPacket == nil || s.Hybrid {
+			lb.Close()
+			return errors.New("mesh requires an IPv4 address, ingress handler and non-hybrid mode")
+		}
+	}
 	lb.onDERPRecv = func(regionID tailcfg.DERPRegionID, src key.NodePublic, pkt []byte) bool {
 		if !IsMeowPacket(pkt) {
 			return false
@@ -801,6 +813,9 @@ func (s *Server) startLocked(ctx context.Context) error {
 		panic("unreachable from tailcat") // but required by Dialer currently
 	}
 
+	if s.OnMeshPacket != nil {
+		s.installMeshIngress(lb)
+	}
 	sys.Tun.Get().Start()
 
 	s.lb = lb
@@ -1560,6 +1575,13 @@ func (b *locoBackend) peerConfig(k key.NodePublic) (_ wgcfg.PeerConfig, ok bool)
 	if !ok {
 		return wgcfg.PeerConfig{}, false
 	}
+	if b.mesh != nil {
+		if p, ok := b.mesh.byKey[k]; ok {
+			conf := withPSK(n.AllowedIPs)
+			conf.PresharedKey = device.NoisePresharedKey(p.PresharedKey)
+			return conf, true
+		}
+	}
 	return withPSK(n.AllowedIPs), true
 }
 
@@ -1599,7 +1621,16 @@ func (b *locoBackend) peerByIP(dst netip.Addr) (_ key.NodePublic, ok bool) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if dst.Is4() && b.mesh != nil {
+		k, ok := b.mesh.byIP[dst]
+		return k, ok
+	}
 	for k := range b.clients {
+		if b.mesh != nil {
+			if _, ok := b.mesh.byKey[k]; ok {
+				continue
+			}
+		}
 		if tcAddrForKey(k) == dst {
 			return k, true
 		}
@@ -1684,8 +1715,8 @@ func (b *locoBackend) advertiseEndpoints() {
 	payload := (&disco.CallMeMaybe{MyNumber: eps}).AppendMarshal(nil)
 	discoPriv := discoPrivateForNode(b.priv)
 	mc := b.sys.MagicSock.Get()
-	regionID := b.derpRegionID()
 	for _, p := range peers {
+		regionID := p.HomeDERP()
 		// Frame and seal the message the same way magicsock's
 		// sendDiscoMessage does, so the peer's stock magicsock
 		// processes it natively.

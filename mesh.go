@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"maps"
 	"net/netip"
-	"reflect"
 	"slices"
 
 	"tailscale.com/net/packet"
@@ -42,12 +41,33 @@ func (s *Server) MeshHomeDERP(remote *tailcfg.DERPRegion) (tailcfg.DERPRegionID,
 		for id, r := range s.lb.dm.Regions {
 			ci := ConnInfo{Region: []*tailcfg.DERPRegion{r}, ServerPublic: NodePublic{s.lb.pub}}
 			canonical, err := ParseAddr(ci.Addr())
-			if err == nil && len(canonical.Region) == 1 && reflect.DeepEqual(canonical.Region[0].Nodes, remote.Nodes) {
+			if err == nil && len(canonical.Region) == 1 && sameRelayNodes(canonical.Region[0].Nodes, remote.Nodes) {
 				return id, nil
 			}
 		}
 	}
 	return 0, errors.New("native mesh peer uses an unknown DERP region")
+}
+
+// The automatic selector shuffles nodes before advertising the region.
+func sameRelayNodes(a, b []*tailcfg.DERPNode) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	counts := make(map[tailcfg.DERPNode]int, len(a))
+	for _, n := range a {
+		if n == nil {
+			return false
+		}
+		counts[*n]++
+	}
+	for _, n := range b {
+		if n == nil || counts[*n] == 0 {
+			return false
+		}
+		counts[*n]--
+	}
+	return true
 }
 
 func newMeshTable(local netip.Addr, self key.NodePublic, psk PresharedKey, peers []MeshPeer) (*meshTable, error) {

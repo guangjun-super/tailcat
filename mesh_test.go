@@ -3,18 +3,27 @@ package tailcat
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"testing"
 	"time"
 
 	"tailscale.com/envknob"
+	"tailscale.com/tailcfg"
 	"tailscale.com/tstest/integration"
 	"tailscale.com/types/key"
 )
 
 func TestMeshThreeNodesDERP(t *testing.T) {
 	envknob.SetenvForTest(t, "TS_DEBUG_NEVER_DIRECT_UDP", "true")
-	region := integration.RunDERPAndSTUN(t, mkLogger(t, "relay"), "127.0.0.1").Regions[1]
+	dm := integration.RunDERPAndSTUN(t, mkLogger(t, "relay1"), "127.0.0.1")
+	other := integration.RunDERPAndSTUN(t, mkLogger(t, "relay2"), "127.0.0.1").Regions[1]
+	other.RegionID, other.Nodes[0].RegionID, other.Nodes[0].Name = 2, 2, "t2"
+	dm.Regions[2] = other
+	catalog := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { json.NewEncoder(w).Encode(dm) }))
+	t.Cleanup(catalog.Close)
 	type receipt struct {
 		k   key.NodePublic
 		tag byte
@@ -25,7 +34,8 @@ func TestMeshThreeNodesDERP(t *testing.T) {
 	for i := range servers {
 		addr := netip.AddrFrom4([4]byte{10, 42, 0, byte(i + 1)})
 		rx[i] = make(chan receipt, 16)
-		s := &Server{Key: key.NewNode(), Region: region, PresharedKey: NewPresharedKey(), MeshAddress: addr, Logf: mkLogger(t, addr.String()), OnMeshPacket: func(k key.NodePublic, p []byte) {
+		home := tailcfg.DERPRegionID(1 + i%2)
+		s := &Server{Key: key.NewNode(), RegionID: home, DERPMapURL: catalog.URL, PresharedKey: NewPresharedKey(), MeshAddress: addr, Logf: mkLogger(t, addr.String()), OnMeshPacket: func(k key.NodePublic, p []byte) {
 			if len(p) == 29 {
 				select {
 				case rx[i] <- receipt{k, p[28]}:
@@ -38,12 +48,25 @@ func TestMeshThreeNodesDERP(t *testing.T) {
 		}
 		t.Cleanup(func() { s.Close() })
 		servers[i] = s
-		peers = append(peers, MeshPeer{Address: addr, Key: s.Key.Public(), DiscoKey: DiscoPublicForNode(s.Key).DiscoPublic, HomeDERP: region.RegionID, PresharedKey: s.PresharedKey})
+		ci, err := ParseAddr(s.TailcatAddr())
+		if err != nil || len(ci.Region) != 1 {
+			t.Fatal("must advertise only own home")
+		}
+		id, err := s.MeshHomeDERP(ci.Region[0])
+		if err != nil || id != home {
+			t.Fatalf("advertised wrong home: %d %v", id, err)
+		}
+		peers = append(peers, MeshPeer{Address: addr, Key: s.Key.Public(), DiscoKey: DiscoPublicForNode(s.Key).DiscoPublic, HomeDERP: home, PresharedKey: s.PresharedKey})
 	}
 	for i, s := range servers {
 		var others []MeshPeer
 		for j, p := range peers {
 			if i != j {
+				ci, _ := ParseAddr(servers[j].TailcatAddr())
+				id, err := s.MeshHomeDERP(ci.Region[0])
+				if err != nil || id != p.HomeDERP {
+					t.Fatalf("peer %d: resolved home %d: %v", j, id, err)
+				}
 				others = append(others, p)
 			}
 		}
@@ -142,5 +165,45 @@ func TestMeshPeerTable(t *testing.T) {
 	duplicate.Address = bm.Address
 	if _, err := newMeshTable(ip("10.0.0.1"), a, pa, []MeshPeer{bm, duplicate}); err == nil {
 		t.Fatal("duplicate address accepted")
+	}
+}
+
+func TestMeshHomeRelayOrder(t *testing.T) {
+	r := &tailcfg.DERPRegion{RegionID: 304, Nodes: []*tailcfg.DERPNode{{HostName: "one.example"}, {HostName: "two.example"}}}
+	b := newLocoBackend(key.NewNode(), NewPresharedKey())
+	b.dm = &tailcfg.DERPMap{Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{304: r}}
+	s := &Server{lb: b}
+	ci := ConnInfo{ServerPublic: NodePublic{b.pub}, Region: []*tailcfg.DERPRegion{r}}
+	adv, err := ParseAddr(ci.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes := adv.Region[0].Nodes
+	nodes[0], nodes[1] = nodes[1], nodes[0]
+	if got, err := s.MeshHomeDERP(adv.Region[0]); err != nil || got != 304 {
+		t.Fatalf("reordered region: %d %v", got, err)
+	}
+	nodes[0].DERPPort = 1234
+	if _, err := s.MeshHomeDERP(adv.Region[0]); err == nil {
+		t.Fatal("accepted untrusted relay port")
+	}
+}
+
+func TestDERPCatalogCacheByMode(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		regions := map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{1: {RegionID: 1}}
+		if r.Header.Get("Tailcat-Mode") == "client" {
+			regions[2] = &tailcfg.DERPRegion{RegionID: 2}
+		}
+		json.NewEncoder(w).Encode(&tailcfg.DERPMap{Regions: regions})
+	}))
+	defer s.Close()
+	cache := new(memDERPMapCache)
+	if _, err := fetchDERPMap(t.Context(), s.URL, "server", cache); err != nil {
+		t.Fatal(err)
+	}
+	dm, err := fetchDERPMap(t.Context(), s.URL, "client", cache)
+	if err != nil || dm.Regions[2] == nil {
+		t.Fatalf("cached restricted map: %v", err)
 	}
 }

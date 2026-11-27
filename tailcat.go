@@ -368,6 +368,7 @@ type locoBackend struct {
 	addrPrefix     netip.Prefix
 	ns             *netstack.Impl
 	dm             *tailcfg.DERPMap
+	serverHome     tailcfg.DERPRegionID // only this region is advertised to peers
 	logf           logger.Logf
 	serverPub      key.NodePublic  // non-zero if we're a client (server's public key)
 	serverDiscoPub key.DiscoPublic // non-zero if we're a client (server's disco key)
@@ -400,6 +401,9 @@ type locoBackend struct {
 }
 
 func (b *locoBackend) derpRegionID() tailcfg.DERPRegionID {
+	if b.serverHome != 0 {
+		return b.serverHome
+	}
 	if b.dm == nil {
 		panic("no derp map")
 	}
@@ -678,9 +682,22 @@ func (s *Server) startLocked(ctx context.Context) error {
 		psk = psk.ForHybrid()
 	}
 	reg := s.Region
+	var catalog *tailcfg.DERPMap
+	// A native node also dials other servers. Use the locally trusted client
+	// catalog, not the location-filtered server list or peer-supplied relays.
+	if s.MeshAddress.IsValid() && (reg == nil || s.DERPMapURL != "") {
+		var err error
+		catalog, err = fetchDERPMap(ctx, cmp.Or(s.DERPMapURL, DefaultDERPMapURL), "client", s.DERPMapCache)
+		if err != nil {
+			return err
+		}
+	}
 	if reg == nil {
 		ci := &ConnInfo{RegionID: cmp.Or(s.RegionID, -1)}
 		opts := []any{ExpandForServer}
+		if catalog != nil {
+			opts = append(opts, catalog)
+		}
 		if s.DERPMapURL != "" {
 			opts = append(opts, DERPMapURL(s.DERPMapURL))
 		}
@@ -700,6 +717,17 @@ func (s *Server) startLocked(ctx context.Context) error {
 	lb.hybrid = s.Hybrid
 	lb.logf = logf
 	lb.dm = &tailcfg.DERPMap{}
+	lb.serverHome = reg.RegionID
+	if catalog != nil {
+		for id, remote := range catalog.Regions {
+			if remote == nil || id <= 0 || remote.RegionID != id || id == reg.RegionID || len(remote.Nodes) == 0 || slices.Contains(remote.Nodes, nil) {
+				continue
+			}
+			r := *remote
+			r.NoMeasureNoHome = true // reachable for peers, not our advertised home
+			mak.Set(&lb.dm.Regions, id, &r)
+		}
+	}
 	mak.Set(&lb.dm.Regions, reg.RegionID, reg)
 	lb.allowClient = s.AllowClient
 
@@ -1106,9 +1134,7 @@ func (lb *locoBackend) tailcatAddr() Addr {
 	ci.ServerDiscoPublic = DiscoPublic{lb.discoPublic()}
 	ci.PresharedKey = lb.presharedKey
 	ci.Hybrid = lb.hybrid
-	for _, r := range lb.dm.Regions {
-		ci.Region = append(ci.Region, r)
-	}
+	ci.Region = []*tailcfg.DERPRegion{lb.dm.Regions[lb.derpRegionID()]}
 	if len(lb.dm.Regions) == 0 {
 		panic("no regions in derpmap")
 	}
@@ -1367,7 +1393,9 @@ func fetchDERPMap(ctx context.Context, fetchURL, mode string, cache DERPMapCache
 	}
 	var cachedData []byte
 	var cachedETag string
-	if data, etag, storedAt, ok := cache.Get(fetchURL); ok {
+	// The response varies by Tailcat-Mode, including which regions are visible.
+	cacheKey := fetchURL + "#tailcat-mode=" + mode
+	if data, etag, storedAt, ok := cache.Get(cacheKey); ok {
 		if dm := decodeDERPMap(data); dm != nil {
 			if time.Since(storedAt) < derpMapCacheMaxAge {
 				return dm, nil
@@ -1403,7 +1431,7 @@ func fetchDERPMap(ctx context.Context, fetchURL, mode string, cache DERPMapCache
 	defer res.Body.Close()
 	if res.StatusCode == http.StatusNotModified && cachedData != nil {
 		// Still valid; re-store it to restart the freshness window.
-		cache.Put(fetchURL, cachedData, cachedETag)
+		cache.Put(cacheKey, cachedData, cachedETag)
 		return decodeDERPMap(cachedData), nil
 	}
 	if res.StatusCode != 200 {
@@ -1417,7 +1445,7 @@ func fetchDERPMap(ctx context.Context, fetchURL, mode string, cache DERPMapCache
 	if dm == nil {
 		return staleOr(fmt.Errorf("invalid DERP map JSON from %v", fetchURL))
 	}
-	cache.Put(fetchURL, body, res.Header.Get("Etag"))
+	cache.Put(cacheKey, body, res.Header.Get("Etag"))
 	return dm, nil
 }
 
@@ -1764,6 +1792,10 @@ func (lb *locoBackend) Start() error {
 	mc.SetDERPMap(lb.dm)
 
 	derpRegion := lb.derpRegionID()
+	if lb.serverHome != 0 && len(lb.dm.Regions) > 1 {
+		// Seed the advertised home even when netcheck has no UDP measurements.
+		mc.ForceSetNearestDERP(derpRegion)
+	}
 
 	nm := &netmap.NetworkMap{
 		NodeKey: lb.pub,

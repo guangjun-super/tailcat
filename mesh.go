@@ -202,21 +202,50 @@ func (s *Server) ReplaceMeshPeers(peers []MeshPeer) error {
 	return nil
 }
 
-// SendMeshPacket injects a cluster IPv4 packet, not a Tailcat UDP flow. The
-// caller keeps its buffer and is responsible for its membership/expiry policy.
+// MaxMeshBatchSize bounds a single injection into the shared WireGuard reader.
+const MaxMeshBatchSize = 16
+
+// ErrUnknownMeshDestination indicates that no packets were queued because a
+// destination did not have an active mesh binding.
+var ErrUnknownMeshDestination = errors.New("unknown mesh destination")
+
+// SendMeshPacket injects one cluster IPv4 packet.
 func (s *Server) SendMeshPacket(ctx context.Context, buf []byte) error {
-	if s.lb == nil || s.OnMeshPacket == nil || len(buf) < 20 || buf[0]>>4 != 4 || netip.AddrFrom4([4]byte(buf[12:16])) != s.MeshAddress {
-		return errors.New("invalid outbound mesh packet")
-	}
-	dst := netip.AddrFrom4([4]byte(buf[16:20]))
+	return s.SendMeshPackets(ctx, [][]byte{buf})
+}
+
+// SendMeshPackets validates the entire batch against one mesh snapshot before
+// injection. Callers retain their buffers and enforce membership policy.
+func (s *Server) SendMeshPackets(ctx context.Context, packets [][]byte) error {
 	b := s.lb
-	b.mu.Lock()
-	ok := b.mesh != nil && !b.mesh.byIP[dst].IsZero()
-	b.mu.Unlock()
-	if !ok {
-		return errors.New("unknown mesh destination")
+	if b == nil || s.OnMeshPacket == nil || len(packets) > MaxMeshBatchSize {
+		return errors.New("invalid outbound mesh batch")
 	}
-	return b.sys.Tun.Get().InjectOutboundContext(ctx, slices.Clone(buf))
+	if len(packets) == 0 {
+		return nil
+	}
+	b.mu.Lock()
+	for _, buf := range packets {
+		if len(buf) < 20 || buf[0]>>4 != 4 || netip.AddrFrom4([4]byte(buf[12:16])) != s.MeshAddress {
+			b.mu.Unlock()
+			return errors.New("invalid outbound mesh packet")
+		}
+		dst := netip.AddrFrom4([4]byte(buf[16:20]))
+		if b.mesh == nil || b.mesh.byIP[dst].IsZero() {
+			b.mu.Unlock()
+			return ErrUnknownMeshDestination
+		}
+	}
+	b.mu.Unlock()
+	t := b.sys.Tun.Get()
+	if len(packets) == 1 {
+		return t.InjectOutboundContext(ctx, slices.Clone(packets[0]))
+	}
+	owned := make([][]byte, len(packets))
+	for i, p := range packets {
+		owned[i] = slices.Clone(p)
+	}
+	return t.InjectOutboundBatchContext(ctx, owned)
 }
 
 func (s *Server) installMeshIngress(b *locoBackend) {

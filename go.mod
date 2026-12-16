@@ -113,4 +113,4 @@ require (
 	honnef.co/go/tools v0.8.1 // indirect
 )
 
-replace tailscale.com => github.com/guangjun-super/tailscale v0.0.0-20261216083607-192c4df50f13
+replace tailscale.com => github.com/guangjun-super/tailscale v0.0.0-20261216094457-6c409cb36410

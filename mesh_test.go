@@ -74,14 +74,17 @@ func TestMeshThreeNodesDERP(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	send := func(i, j int, tag byte) error {
+	makePacket := func(i, j int, tag byte) []byte {
 		pkt := []byte{0x45, 0, 0, 29, 0, 0, 0, 0, 64, 17, 0, 0, 10, 42, 0, byte(i + 1), 10, 42, 0, byte(j + 1), 0x2a, 0x01, 0x2a, 0x02, 0, 9, 0, 0, tag}
 		var sum uint32
 		for n := 0; n < 20; n += 2 {
 			sum += uint32(binary.BigEndian.Uint16(pkt[n:]))
 		}
 		binary.BigEndian.PutUint16(pkt[10:], ^uint16((sum&0xffff)+(sum>>16)))
-		return servers[i].SendMeshPacket(t.Context(), pkt)
+		return pkt
+	}
+	send := func(i, j int, tag byte) error {
+		return servers[i].SendMeshPacket(t.Context(), makePacket(i, j, tag))
 	}
 	// Allow several WireGuard retries when both ends initiate simultaneously.
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
@@ -114,6 +117,34 @@ func TestMeshThreeNodesDERP(t *testing.T) {
 				t.Fatal("cross-delivery to third node")
 			}
 			seen[r.tag] = true
+		}
+	}
+	// Mixed destinations share a single injection; each peer must receive its
+	// packets in order even after the caller immediately reuses the buffers.
+	batch := make([][]byte, MaxMeshBatchSize)
+	for i := range batch {
+		batch[i] = makePacket(0, 1+i%2, byte(20+i))
+	}
+	if err := servers[0].SendMeshPackets(ctx, batch); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range batch {
+		clear(p)
+	}
+	for i := range batch {
+		for {
+			select {
+			case <-ctx.Done():
+				t.Fatalf("missing batch packet %d", i)
+			case r := <-rx[1+i%2]:
+				if r.tag < 20 {
+					continue
+				}
+				if r.tag != byte(20+i) || r.k != peers[0].Key {
+					t.Fatalf("batch packet %d: %+v", i, r)
+				}
+			}
+			break
 		}
 	}
 	// Expiry must leave the existing peer and its historical counters intact.
@@ -166,6 +197,9 @@ func TestMeshThreeNodesDERP(t *testing.T) {
 	}
 	if err := servers[0].ReplaceMeshPeers(peers[1:2]); err != nil {
 		t.Fatal(err)
+	}
+	if err := servers[0].SendMeshPackets(ctx, [][]byte{makePacket(0, 1, 6), makePacket(0, 2, 7)}); err != ErrUnknownMeshDestination {
+		t.Fatalf("mixed revoked batch: %v", err)
 	}
 	if err := send(0, 2, 5); err == nil {
 		t.Fatal("revoked peer still routable")

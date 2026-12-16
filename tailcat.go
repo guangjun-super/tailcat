@@ -80,6 +80,7 @@ import (
 	"tailscale.com/net/netns"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/net/tsdial"
+	"tailscale.com/net/tstun"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tsd"
 	"tailscale.com/types/ipproto"
@@ -773,7 +774,7 @@ func (s *Server) startLocked(ctx context.Context) error {
 		return false
 	}
 
-	if err := createEngine(logf, lb, s.ExcludedEndpointPrefixes); err != nil {
+	if err := createEngine(logf, lb, s.ExcludedEndpointPrefixes, s.OnMeshPacket != nil); err != nil {
 		lb.Close()
 		return fmt.Errorf("createEngine: %w", err)
 	}
@@ -2069,7 +2070,7 @@ func newNetMon(bus *eventbus.Bus, logf logger.Logf) *netmon.Monitor {
 }
 
 // createEngine creates the wgengine.Engine with userspace networking.
-func createEngine(logf logger.Logf, lb *locoBackend, excludedEndpointPrefixes []netip.Prefix) (err error) {
+func createEngine(logf logger.Logf, lb *locoBackend, excludedEndpointPrefixes []netip.Prefix, mesh bool) (err error) {
 	sys := &lb.sys
 	conf := wgengine.Config{
 		ListenPort:    0,
@@ -2083,6 +2084,9 @@ func createEngine(logf logger.Logf, lb *locoBackend, excludedEndpointPrefixes []
 		DERPAppName:   "tailcat-client",
 
 		ExcludedEndpointPrefixes: slices.Clone(excludedEndpointPrefixes),
+	}
+	if mesh {
+		conf.Tun = tstun.NewFakeWithBatchSize(MaxMeshBatchSize)
 	}
 	if lb.isServer {
 		conf.DERPAppName = "tailcat-server"
@@ -2233,7 +2237,7 @@ func (c *Client) initLocked() error {
 		return true // client ignores MeowPing
 	}
 
-	if err := createEngine(logf, lb, c.ExcludedEndpointPrefixes); err != nil {
+	if err := createEngine(logf, lb, c.ExcludedEndpointPrefixes, false); err != nil {
 		lb.Close()
 		return fmt.Errorf("createEngine: %w", err)
 	}

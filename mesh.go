@@ -94,6 +94,27 @@ func newMeshTable(local netip.Addr, self key.NodePublic, psk PresharedKey, peers
 	return t, nil
 }
 
+// ExpireMeshPeerSession marks an authorized mesh peer's outbound WireGuard
+// keys as expired without changing the peer, its routes or discovery state.
+// The next packet initiates a handshake. Inactive peers stay lazy.
+// As with ReplaceMeshPeers, calls must not race Close.
+func (s *Server) ExpireMeshPeerSession(k key.NodePublic) error {
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
+	b := s.lb
+	if b == nil || s.OnMeshPacket == nil {
+		return errors.New("mesh server not started")
+	}
+	b.mu.Lock()
+	known := b.mesh != nil && !b.mesh.byKey[k].Key.IsZero()
+	b.mu.Unlock()
+	if !known {
+		return errors.New("unknown mesh peer")
+	}
+	b.sys.Engine.Get().ExpireDevicePeerKeypairs(k)
+	return nil
+}
+
 // ReplaceMeshPeers installs a complete snapshot. Calls must not race Close.
 // The initial mode requires the peers' DERP regions to exist in this server's map.
 func (s *Server) ReplaceMeshPeers(peers []MeshPeer) error {

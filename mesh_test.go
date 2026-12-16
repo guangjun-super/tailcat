@@ -116,6 +116,39 @@ func TestMeshThreeNodesDERP(t *testing.T) {
 			seen[r.tag] = true
 		}
 	}
+	// Expiry must leave the existing peer and its historical counters intact.
+	s := servers[0]
+	peerKey := peers[1].Key
+	prior := s.Status().Peer[peerKey]
+	if prior == nil || prior.LastHandshake.IsZero() {
+		t.Fatal("missing initial handshake")
+	}
+	if err := s.ExpireMeshPeerSession(key.NewNode().Public()); err == nil {
+		t.Fatal("accepted a non-mesh peer")
+	}
+	if err := s.ExpireMeshPeerSession(peerKey); err != nil {
+		t.Fatal(err)
+	}
+	if p := s.Status().Peer[peerKey]; p == nil || !p.LastHandshake.Equal(prior.LastHandshake) || p.TxBytes < prior.TxBytes {
+		t.Fatal("expiry lost peer state or initiated a handshake")
+	}
+	if err := send(0, 1, 8); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			t.Fatal("first packet after expiry was not delivered")
+		case r := <-rx[1]:
+			if r.tag != 8 {
+				continue
+			}
+			if !s.Status().Peer[peerKey].LastHandshake.After(prior.LastHandshake) {
+				t.Fatal("packet sent with stale key")
+			}
+		}
+		break
+	}
 	// Change the local transport socket without refreshing any peer state.
 	servers[0].lb.sys.MagicSock.Get().Rebind()
 	recovered := false
